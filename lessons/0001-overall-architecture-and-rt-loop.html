@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lesson 01: 整体架构与实时控制主循环 — ROS 2 Control</title>
+  <link rel="stylesheet" href="../assets/lesson.css" />
+</head>
+<body>
+  <main>
+    <div class="topbar">
+      <span>ROS 2 Control · Lesson 01</span>
+      <nav>
+        <a href="../reference/glossary.html">核心术语表</a>
+        <a href="../MISSION.md">Mission</a>
+        <a href="../RESOURCES.md">Resources</a>
+      </nav>
+    </div>
+
+    <div class="lesson-kicker">Lesson 01 · Architecture &amp; Real-Time Loop</div>
+    <h1>ROS 2 Control 整体架构与实时控制主循环</h1>
+    <p class="subtitle">从 Nav2 / MoveIt 2 到底层硬件驱动之间，为什么需要一层独立的实时控制框架？它在单进程内如何隔离实时循环与非实时 ROS 2 通信？</p>
+
+    <!-- 1. 设计目的 -->
+    <h2><span class="step-num">01</span>设计目的</h2>
+    <p>如果你已经熟悉 ROS 2 Navigation2，你一定习惯了这样的分层：Nav2 的 <code>controller_server</code> 按 10–20 Hz 输出 <code>/cmd_vel</code>（<code>geometry_msgs/msg/TwistStamped</code>），而底层底盘驱动订阅这个话题并驱动电机。但一旦进入真实机器人工程，直接把 ROS 2 节点和底层硬件驱动绑死会立刻暴露三个核心痛点：</p>
+    <ul>
+      <li><strong>算法与硬件强耦合</strong>：更换底盘电机驱动（比如从 CAN 换成 EtherCAT，或从真实机器人切到 Gazebo 仿真）时，控制算法和通信代码被迫重写。</li>
+      <li><strong>DDS 通信与标准 Executor 缺乏硬实时确定性</strong>：ROS 2 话题回调跑在非实时线程池里，涉及序列化、动态内存分配与内核网络栈，无法支撑 500 Hz–2 kHz 的关节力控/速度闭环。</li>
+      <li><strong>多控制器与硬件资源冲突</strong>：同一个机械臂可能在不同阶段切换关节位置控制、力矩控制或安全急停控制器，必须有一个仲裁者保证同一执行器在任意时刻只受一个控制器写控制，且切换过程无冲击。</li>
+    </ul>
+    <p><strong>ROS 2 Control 的核心设计目的</strong>就是解决这三件事：在<strong>上层规划（Nav2 / MoveIt 2）</strong>与<strong>底层硬件驱动（CAN / EtherCAT / 串口 / 仿真器）</strong>之间建立一套<strong>实时、硬件无关、插件化</strong>的控制中枢——它把控制算法（Controllers）和硬件驱动（Hardware Components）彻底解耦，并把它们装进同一个进程内的确定性实时循环（<code>read → update → write</code>）里以零拷贝内存直接交互。</p>
+
+    <div class="callout">
+      <div class="callout-title">与 Nav2 的架构类比</div>
+      Nav2 用 <code>pluginlib</code> + <code>LifecycleNode</code> 统一管理规划器/局部控制器插件，但它面向的是 <strong>10–50 Hz 非实时感知规划层</strong>；<code>ros2_control</code> 同样基于 <code>pluginlib</code> 与生命周期状态机，但面向的是 <strong>100 Hz–2 kHz 实时运动控制层</strong>，且所有控制器与硬件驱动运行在<strong>同一进程</strong>中，通过共享内存句柄（而非 DDS 话题）完成高频数据交换。
+    </div>
+
+    <!-- 2. 核心概念 -->
+    <h2><span class="step-num">02</span>核心概念</h2>
+    <p>整个框架围绕四个核心角色与两条并行线程展开（术语定义详见 <a href="../reference/glossary.html">核心术语表</a>）：</p>
+    <ol>
+      <li><strong><code>ControllerManager</code></strong>：中枢编排者。既是 ROS 2 节点（接收外部 <code>load/configure/switch</code> 等 Service 请求），也是实时循环的驱动接口（暴露 <code>read()</code> / <code>update()</code> / <code>write()</code>）。</li>
+      <li><strong><code>ResourceManager</code></strong>：硬件资源的唯一所有者。负责解析 URDF 中的 <code>&lt;ros2_control&gt;</code> 描述、加载硬件插件，并维护所有硬件导出的 <code>StateInterface</code>（只读，可多控制器共享）和 <code>CommandInterface</code>（可写，单控制器独占）。</li>
+      <li><strong><code>Controller</code>（<code>ControllerInterfaceBase</code> 派生类）</strong>：实时控制算法插件（如 <code>diff_drive_controller</code>、<code>joint_trajectory_controller</code>）。对外可订阅 Nav2/MoveIt 2 的非实时 ROS 2 话题/Action，对内在 RT 循环里只读写内存里的 State/Command Interface。</li>
+      <li><strong>RT 线程 vs Non-RT Executor 线程分离</strong>：
+        <ul>
+          <li><strong>非实时主线程</strong>：运行 <code>rclcpp::executors::MultiThreadedExecutor::spin()</code>，处理 ROS 2 参数、服务、话题回调。</li>
+          <li><strong>实时控制线程（<code>cm_thread</code>）</strong>：配置 <code>SCHED_FIFO</code> 实时优先级、CPU 亲和性与 <code>mlockall</code> 锁内存，以固定周期循环执行 <code>read() → update() → write()</code>。</li>
+        </ul>
+      </li>
+    </ol>
+
+    <div class="diagram-box">
+      <svg viewBox="0 0 740 310" width="100%" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif">
+        <!-- Upper layer -->
+        <rect x="20" y="14" width="700" height="48" rx="6" fill="#e6f2f3" stroke="#1d5c63" stroke-width="1.2"/>
+        <text x="370" y="34" text-anchor="middle" font-size="13" font-weight="600" fill="#1d5c63">上层应用（非实时 ROS 2 话题 / Action / Service）</text>
+        <text x="370" y="52" text-anchor="middle" font-size="11" fill="#3a5f63">Nav2 (/cmd_vel)  ·  MoveIt 2 (FollowJointTrajectory)  ·  ros2 control CLI (switch_controller)</text>
+
+        <!-- Process boundary -->
+        <rect x="20" y="82" width="700" height="216" rx="8" fill="#fffff8" stroke="#8b2e24" stroke-width="1.5" stroke-dasharray="6,4"/>
+        <text x="34" y="102" font-size="11" font-weight="600" fill="#8b2e24">ros2_control_node（单进程）</text>
+
+        <!-- Non-RT Thread -->
+        <rect x="38" y="114" width="210" height="168" rx="6" fill="#f7f6ee" stroke="#9e9a8a" stroke-width="1"/>
+        <text x="143" y="135" text-anchor="middle" font-size="12" font-weight="600" fill="#1a1a18">Non-RT 线程（Executor）</text>
+        <text x="143" y="155" text-anchor="middle" font-size="11" fill="#55554e">MultiThreadedExecutor::spin()</text>
+        <rect x="52" y="168" width="182" height="36" rx="4" fill="#ffffff" stroke="#dcd8c8"/>
+        <text x="143" y="190" text-anchor="middle" font-size="11" fill="#1a1a18">CM Services (load/switch)</text>
+        <rect x="52" y="214" width="182" height="52" rx="4" fill="#ffffff" stroke="#dcd8c8"/>
+        <text x="143" y="235" text-anchor="middle" font-size="11" fill="#1a1a18">Controller 订阅回调</text>
+        <text x="143" y="253" text-anchor="middle" font-size="10" fill="#55554e">通过 RealtimeBuffer 传给 RT</text>
+
+        <!-- RT Thread -->
+        <rect x="272" y="114" width="430" height="168" rx="6" fill="#f5e9e7" stroke="#8b2e24" stroke-width="1.2"/>
+        <text x="487" y="135" text-anchor="middle" font-size="12" font-weight="600" fill="#8b2e24">RT 线程（cm_thread · SCHED_FIFO · mlockall）</text>
+
+        <!-- Step 1: read -->
+        <rect x="288" y="152" width="118" height="62" rx="5" fill="#ffffff" stroke="#8b2e24"/>
+        <text x="347" y="175" text-anchor="middle" font-size="12" font-weight="600" fill="#1a1a18">1. cm->read()</text>
+        <text x="347" y="194" text-anchor="middle" font-size="10" fill="#55554e">HW 驱动 → State</text>
+
+        <!-- Step 2: update -->
+        <rect x="428" y="152" width="118" height="62" rx="5" fill="#ffffff" stroke="#8b2e24"/>
+        <text x="487" y="175" text-anchor="middle" font-size="12" font-weight="600" fill="#1a1a18">2. cm->update()</text>
+        <text x="487" y="194" text-anchor="middle" font-size="10" fill="#55554e">Controllers 计算</text>
+
+        <!-- Step 3: write -->
+        <rect x="568" y="152" width="118" height="62" rx="5" fill="#ffffff" stroke="#8b2e24"/>
+        <text x="627" y="175" text-anchor="middle" font-size="12" font-weight="600" fill="#1a1a18">3. cm->write()</text>
+        <text x="627" y="194" text-anchor="middle" font-size="10" fill="#55554e">Command → HW</text>
+
+        <!-- ResourceManager bar -->
+        <rect x="288" y="230" width="398" height="38" rx="5" fill="#1d5c63"/>
+        <text x="487" y="253" text-anchor="middle" font-size="11.5" font-weight="600" fill="#ffffff">ResourceManager（State/Command 内存句柄 + Hardware Plugins）</text>
+
+        <!-- Arrows -->
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b2e24"/>
+          </marker>
+          <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d5c63"/>
+          </marker>
+        </defs>
+        <line x1="143" y1="62" x2="143" y2="112" stroke="#1d5c63" stroke-width="1.5" marker-end="url(#arrow-teal)"/>
+        <line x1="406" y1="183" x2="426" y2="183" stroke="#8b2e24" stroke-width="1.5" marker-end="url(#arrow)"/>
+        <line x1="546" y1="183" x2="566" y2="183" stroke="#8b2e24" stroke-width="1.5" marker-end="url(#arrow)"/>
+        <line x1="248" y1="195" x2="270" y2="195" stroke="#55554e" stroke-width="1.2" stroke-dasharray="3,2" marker-end="url(#arrow)"/>
+      </svg>
+      <div class="diagram-caption">图 1：ros2_control_node 单进程双线程模型与 read → update → write 实时闭环</div>
+    </div>
+
+    <!-- 3. 结合真实源码讲解 -->
+    <h2><span class="step-num">03</span>结合真实源码讲解</h2>
+    <p>打开当前仓库中你正在查看的入口文件 <code>controller_manager/src/ros2_control_node.cpp</code>，整段代码只有 185 行，却完整展现了整个框架的运行骨架。</p>
+
+    <h3>3.1 进程初始化与内存锁定（L40–L75）</h3>
+    <div class="code-block">
+      <div class="code-header">
+        <span>controller_manager/src/ros2_control_node.cpp</span>
+        <span>Lines 44–75</span>
+      </div>
+      <pre><code>std::shared_ptr&lt;rclcpp::Executor&gt; executor =
+  std::make_shared&lt;rclcpp::executors::MultiThreadedExecutor&gt;();
+std::string manager_node_name = "controller_manager";
+// ... 构造 cm_node_options ...
+auto cm = std::make_shared&lt;controller_manager::ControllerManager&gt;(
+  executor, manager_node_name, "", cm_node_options);
+
+const bool has_realtime = realtime_tools::has_realtime_kernel();
+const bool lock_memory = cm-&gt;get_parameter_or&lt;bool&gt;("lock_memory", has_realtime);
+if (lock_memory)
+{
+  const auto lock_result = realtime_tools::lock_memory();
+  ...
+}</code></pre>
+    </div>
+    <p>注意两个工程细节：第一，<code>ControllerManager</code> 构造时就拿到了 <code>executor</code> 的共享指针——因为后续通过 <code>load_controller()</code> 动态加载出来的每个 Controller 内部都有一个 <code>rclcpp_lifecycle::LifecycleNode</code>，<code>ControllerManager</code> 会自动把它们挂到这个非实时 <code>executor</code> 上。第二，如果检测到 Linux 实时内核（<code>PREEMPT_RT</code>），默认启用 <code>lock_memory()</code>（底层调用 <code>mlockall(MCL_CURRENT | MCL_FUTURE)</code>），防止 RT 循环触发缺页中断（page fault）导致毫秒级抖动。</p>
+
+    <h3>3.2 独立 RT 线程与核心三步循环（L98–L183）</h3>
+    <div class="code-block">
+      <div class="code-header">
+        <span>controller_manager/src/ros2_control_node.cpp</span>
+        <span>Lines 98–183 (核心节选)</span>
+      </div>
+      <pre><code>std::thread cm_thread(
+  [cm, thread_priority, timing_config]()
+  {
+    // 1. 可选：绑定 CPU 核心（cpu_affinity 参数）
+    // 2. 设置 SCHED_FIFO 实时调度策略（默认优先级 kSchedPriority = 50）
+    realtime_tools::configure_sched_fifo(thread_priority);
+
+    // 3. 等待时钟就绪，初始化周期状态
+    cm-&gt;get_clock()-&gt;wait_until_started();
+    ...
+    while (rclcpp::ok())
+    {
+      auto const current_time = cm-&gt;get_trigger_clock()-&gt;now();
+      auto const measured_period = current_time - state.previous_time;
+      state.previous_time = current_time;
+
+      // 核心三步实时控制闭环
+      cm-&gt;read(cm-&gt;get_trigger_clock()-&gt;now(), measured_period);
+      cm-&gt;update(cm-&gt;get_trigger_clock()-&gt;now(), measured_period);
+      cm-&gt;write(cm-&gt;get_trigger_clock()-&gt;now(), measured_period);
+      state.cycle_end_time = cm-&gt;get_trigger_clock()-&gt;now();
+
+      // 4. 三种周期同步策略：仿真时钟 / 阻塞式硬件同步 / 周期绝对时间休眠
+      if (timing_config.use_sim_time) { sleep_for_sim_time(cm, state); }
+      else if (timing_config.expect_blocking_read_write) { sleep_for_blocking_read_write(...); }
+      else { sleep_for_periodic_cycle(cm, timing_config, state); }
+    }
+  });
+
+executor-&gt;add_node(cm);
+executor-&gt;spin();   // 主线程负责非实时 ROS 2 通信
+cm_thread.join();</code></pre>
+    </div>
+    <p>嵌入式开发者一眼就能看懂这里的精妙之处：<strong>主循环的节拍策略是可插拔的</strong>。对于 EtherCAT 或周期性 CAN 硬件驱动，如果硬件的 <code>read()</code> 本身靠总线周期同步阻塞唤醒，你可以开启 <code>hardware_synchronization.expect_blocking_read_write: true</code>，由硬件时钟作为主时钟源；否则走默认的 <code>sleep_for_periodic_cycle</code>，按绝对时间点休眠以消除累积漂移，并在发生 overrun 时按 <code>overruns.manage</code> 策略处理。</p>
+
+    <!-- 4. 分析关键类和函数 -->
+    <h2><span class="step-num">04</span>分析关键类和函数</h2>
+    <p>顺着 <code>ros2_control_node.cpp</code> L156–L158 的三行调用，我们进入 <code>controller_manager/src/controller_manager.cpp</code>，看清每个函数在 RT 线程里到底做了什么：</p>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 26%;">函数与源码位置</th>
+          <th style="width: 44%;">核心职责</th>
+          <th style="width: 30%;">关键工程细节</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>ControllerManager::read()</code><br/><code>controller_manager.cpp:3344</code></td>
+          <td>调用 <code>resource_manager_-&gt;read(time, period)</code>，遍历所有激活的硬件插件，把最新传感器/编码器数据写入 State Interface。</td>
+          <td>若某硬件返回非 <code>OK</code>，RT 线程会立刻查缓存 <code>get_cached_controllers_to_hardware()</code>，自动停用依赖该硬件的控制器，避免用脏数据控制。</td>
+        </tr>
+        <tr>
+          <td><code>ControllerManager::update()</code><br/><code>controller_manager.cpp:3442</code></td>
+          <td>遍历 <code>rt_controller_list</code> 中处于 active 状态的控制器，按各自频率（支持低于 CM 主频的降频调度）调用 <code>trigger_update()</code>；随后执行 <code>enforce_command_limits(period)</code> 与控制器切换。</td>
+          <td>控制器列表通过 <code>rt_controllers_wrapper_</code> 做<strong>双缓冲（double buffer）</strong>：非实时线程加载/卸载控制器时修改副本，RT 线程无锁切指针；<code>manage_switch()</code> 使用 <code>std::try_to_lock</code>，拿不到锁就下一周期重试，绝不阻塞 RT 线程。</td>
+        </tr>
+        <tr>
+          <td><code>ControllerManager::write()</code><br/><code>controller_manager.cpp:3680</code></td>
+          <td>调用 <code>resource_manager_-&gt;write(time, period)</code>，将控制器写入 Command Interface 的目标指令下发到真实硬件驱动。</td>
+          <td>同样具备故障隔离：若硬件返回 <code>ERROR</code> 或 <code>DEACTIVATE</code>，立即在 RT 回路内停用相关控制器。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="callout warn">
+      <div class="callout-title">RT 边界铁律（写自定义 Controller 和 Hardware Interface 时必守）</div>
+      <code>read()</code>、<code>update()</code>、<code>write()</code> 全部运行在 <code>cm_thread</code> 中。只要你在其中做了 <code>new/malloc</code>、<code>std::vector</code> 扩容、<code>std::mutex::lock()</code> 阻塞等待、或非节流日志，都可能导致优先级反转或周期超时（overrun）。注意观察源码 L3354、L3482：<code>ControllerManager</code> 专门维护了预分配的 <code>rt_buffer_</code>，每次只 <code>clear()</code> 复用容量而绝不重新分配内存。
+    </div>
+
+    <!-- 5. 实际运行或代码示例 -->
+    <h2><span class="step-num">05</span>实际运行或代码示例</h2>
+    <p>由于你的真实 ROS 2 环境位于其他设备，下面是一组可直接在该设备上执行的配置与观测命令，用来验证 <code>ros2_control_node</code> 的实时参数与控制回路状态：</p>
+
+    <div class="code-block">
+      <div class="code-header">
+        <span>controller_manager_rt.yaml — 典型实时控制循环参数配置</span>
+        <span>YAML</span>
+      </div>
+      <pre><code>controller_manager:
+  ros__parameters:
+    update_rate: 500                    # 主循环频率 500 Hz (周期 2 ms)
+    thread_priority: 50                 # SCHED_FIFO 优先级 (1~99)
+    cpu_affinity: [2]                   # 将 cm_thread 绑定到隔离的 CPU 核心 2
+    lock_memory: true                   # 锁定进程内存，避免 page fault
+    overruns:
+      manage: true                      # 检测到超时后自动对齐下一个周期边界
+    hardware_synchronization:
+      expect_blocking_read_write: false # 若底层 EtherCAT/CAN read() 自带同步阻塞则设为 true</code></pre>
+    </div>
+
+    <div class="code-block">
+      <div class="code-header">
+        <span>在远端真实 ROS 2 Linux 设备上观察 RT 线程与控制器状态</span>
+        <span>bash</span>
+      </div>
+      <pre><code># 1. 启动官方 demo（例如 ros2_control_demos 的 diffbot）
+ros2 launch ros2_control_demo_example_2 diffbot.launch.py
+
+# 2. 查看当前加载的硬件组件及其导出的 State / Command Interfaces
+ros2 control list_hardware_components
+ros2 control list_hardware_interfaces
+
+# 3. 查看当前控制器及其生命周期状态（active / inactive）
+ros2 control list_controllers
+
+# 4. 在 Linux 端验证 cm_thread 是否真的跑在 SCHED_FIFO（FF）策略下
+ps -eLo pid,tid,cls,rtprio,psr,comm | grep ros2_control</code></pre>
+    </div>
+
+    <!-- 6. 检验理解 -->
+    <h2><span class="step-num">06</span>检验理解</h2>
+    <p>先完成下面两道快速测验（点击选项立即获得反馈），然后回到对话中回答最后的思考题——确认掌握后我们就记录学习成果并进入第 2 课（<code>ResourceManager</code> 与 Hardware Interface 抽象）。</p>
+
+    <div class="quiz-card"
+         data-correct="1"
+         data-explain-ok="准确。ControllerManager::manage_switch() 在 RT 线程中用 std::try_to_lock 尝试获取 switch_params_.mutex，拿不到就立刻返回并在下一周期重试，保证 RT 循环绝不被非实时服务线程阻塞。"
+         data-explain-err="注意 RT 线程的硬约束：绝不能在 read/update/write 中阻塞等待非实时线程持有的锁。回顾 controller_manager.cpp L3384，manage_switch() 使用了 std::try_to_lock。">
+      <div class="quiz-question">测验 1：当外部通过 ROS 2 Service 调用 <code>switch_controller</code> 时，RT 线程中的 <code>manage_switch()</code> 如果发现 <code>switch_params_.mutex</code> 正被非实时线程占用，会怎么做？</div>
+      <div class="quiz-options">
+        <button class="quiz-opt">阻塞等待锁释放后再继续执行控制循环</button>
+        <button class="quiz-opt">立即返回并在下一个控制周期再次尝试</button>
+        <button class="quiz-opt">抛出运行时异常并停用所有活跃控制器</button>
+        <button class="quiz-opt">直接跳过锁保护强行修改当前控制器表</button>
+      </div>
+      <div class="quiz-feedback"></div>
+    </div>
+
+    <div class="quiz-card"
+         data-correct="2"
+         data-explain-ok="完全正确。如果硬件驱动的 read() 本身靠 EtherCAT/CAN 总线周期同步阻塞唤醒，开启 expect_blocking_read_write 后由硬件主导节拍，避免与 OS 定时器双重等待导致周期错拍。"
+         data-explain-err="提示：回看 ros2_control_node.cpp L162–L176 的三种休眠分支，expect_blocking_read_write 针对的是硬件总线自身已经提供周期阻塞同步的场景。">
+      <div class="quiz-question">测验 2：在什么场景下应该把 <code>hardware_synchronization.expect_blocking_read_write</code> 设为 <code>true</code>？</div>
+      <div class="quiz-options">
+        <button class="quiz-opt">在 Gazebo 仿真中使用仿真时钟运行控制</button>
+        <button class="quiz-opt">在普通 Linux 内核上关闭实时线程优先级</button>
+        <button class="quiz-opt">硬件驱动的读写函数本身按总线周期阻塞</button>
+        <button class="quiz-opt">当多个控制器需要按不同频率降频执行时</button>
+      </div>
+      <div class="quiz-feedback"></div>
+    </div>
+
+    <div class="mentor-box">
+      <strong>推荐一手资料：</strong>
+      <a href="https://control.ros.org/master/doc/ros2_control/controller_manager/doc/userdoc.html" target="_blank" rel="noopener">ControllerManager Official Userdoc (control.ros.org)</a>
+      以及本仓库源码 <code>controller_manager/src/ros2_control_node.cpp</code>。<br/><br/>
+      <strong>随时提问：</strong>如果有任何细节不清楚（例如双缓冲 <code>rt_controllers_wrapper_</code> 的具体实现，或 overrun 的处理逻辑），可以直接在对话里向我追问。
+    </div>
+
+    <div class="lesson-footer">
+      <span>上一课：无</span> · <span>下一课（待解锁）：Lesson 02 — ResourceManager 与 Hardware Interface 抽象</span>
+    </div>
+  </main>
+
+  <script src="../assets/quiz.js"></script>
+</body>
+</html>

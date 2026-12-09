@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ROS 2 Control 核心术语表 — Reference</title>
+  <link rel="stylesheet" href="../assets/lesson.css" />
+</head>
+<body>
+  <main>
+    <div class="topbar">
+      <span>ROS 2 Control · Reference</span>
+      <nav>
+        <a href="../lessons/0001-overall-architecture-and-rt-loop.html">Lesson 01: 整体架构与 RT 主循环</a>
+      </nav>
+    </div>
+
+    <div class="lesson-kicker">Reference · Glossary</div>
+    <h1>ROS 2 Control 核心术语表</h1>
+    <p class="subtitle">本术语表随课程推进持续增补，作为每节课的统一词汇基准。</p>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 28%;">术语</th>
+          <th style="width: 44%;">核心定义</th>
+          <th style="width: 28%;">源码位置 / 所属模块</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>ControllerManager</code></td>
+          <td>核心编排节点（继承自 <code>rclcpp::Node</code>）。一方面通过非实时 ROS 2 Service 管理控制器生命周期与切换，另一方面提供 <code>read()</code> / <code>update()</code> / <code>write()</code> 供 RT 线程周期性调用。</td>
+          <td><code>controller_manager/include/controller_manager/controller_manager.hpp</code></td>
+        </tr>
+        <tr>
+          <td><code>ResourceManager</code></td>
+          <td>硬件资源的统一抽象与所有权管理者。解析 URDF 中的 <code>&lt;ros2_control&gt;</code> 标签，加载所有硬件插件，管理 State/Command Interface 的借用（claim）与冲突检查。</td>
+          <td><code>hardware_interface/include/hardware_interface/resource_manager.hpp</code></td>
+        </tr>
+        <tr>
+          <td><code>Hardware Component</code></td>
+          <td>硬件驱动插件基类，分为三类：<code>SystemInterface</code>（多关节复杂系统）、<code>ActuatorInterface</code>（单执行器）、<code>SensorInterface</code>（纯传感器）。</td>
+          <td><code>hardware_interface/</code></td>
+        </tr>
+        <tr>
+          <td><code>ControllerInterface</code></td>
+          <td>实时控制器插件基类（本质上是封装了生命周期的算法单元）。在 RT 循环中被调用 <code>update()</code>，读取 State Interface、计算控制量并写入 Command Interface。</td>
+          <td><code>controller_interface/</code></td>
+        </tr>
+        <tr>
+          <td><code>StateInterface</code> / <code>CommandInterface</code></td>
+          <td>控制器与硬件之间的零拷贝内存句柄（底层指向 <code>double</code> 值）。<code>StateInterface</code> 只读可共享，<code>CommandInterface</code> 可写且同一时刻只能被一个控制器独占（exclusive claim）。</td>
+          <td><code>hardware_interface/include/hardware_interface/loaned_*.hpp</code></td>
+        </tr>
+        <tr>
+          <td><code>RT Control Loop</code></td>
+          <td>确定性实时控制主循环，每个周期严格按 <code>read() → update() → write()</code> 顺序执行，由高优先级 <code>SCHED_FIFO</code> 线程驱动，严禁动态内存分配与阻塞调用。</td>
+          <td><code>controller_manager/src/ros2_control_node.cpp</code></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="lesson-footer">
+      <p>随后续课程推进，本页将补充 Lifecycle State、LoanedInterface、ChainedController、RealtimeBuffer 等术语。</p>
+    </div>
+  </main>
+</body>
+</html>
